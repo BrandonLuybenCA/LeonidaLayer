@@ -54,3 +54,9 @@ Re-translating is not the same as rebuilding pipelines: a pipeline is only rebui
 ## Verifying a download
 
 Every release lists the SHA-256 of its zips and of `bin\larp.exe` in its notes. In PowerShell: `Get-FileHash .\the-file.zip -Algorithm SHA256`.
+
+### Release integrity check (maintainers)
+
+Anyone with write access can edit a published release, including replacing its zips. `.github/release-checksums.txt` on `main` records the SHA-256 digest of every release asset (`<tag> <asset name> sha256:<hex>`), and `.github/workflows/release-integrity.yml` compares the live assets with it every 3 hours and on every release event. A changed, added or removed asset on a recorded release fails the run and opens an issue titled "Release integrity: a release asset changed".
+
+After publishing a release, a release manager adds its lines in a PR to `main`. To print them: `gh api repos/larpcity/larp/releases/tags/<tag> --jq '.assets[] | "<tag> \(.name) \(.digest)"'`. Until then the run lists the release as unrecorded without failing. An intended re-upload also needs its line updated.
