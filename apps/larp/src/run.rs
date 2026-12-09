@@ -523,10 +523,7 @@ fn saves_dir(
 /// saves, is a new game and then an autosave. Say so, and where the old
 /// saves are. Nothing is copied.
 fn warn_if_new_saves_folder_is_empty(chosen: &Path, old: &Path) {
-    if larp_core::config::folders_overlap(chosen, old) {
-        return;
-    }
-    if folder_has_entries(chosen) || !folder_has_entries(old) {
+    if !new_saves_folder_is_empty(chosen, old) {
         return;
     }
     println!(
@@ -535,6 +532,13 @@ fn warn_if_new_saves_folder_is_empty(chosen: &Path, old: &Path) {
         old.display()
     );
     println!("saves          They were NOT copied. Copy them into the new folder, or the game starts a new game.");
+}
+
+/// [`warn_if_new_saves_folder_is_empty`]'s test: `chosen` is another folder
+/// than `old` (a folder inside it or around it is another folder too), it is
+/// empty, and `old` is not.
+fn new_saves_folder_is_empty(chosen: &Path, old: &Path) -> bool {
+    !larp_core::config::folders_same(chosen, old) && !folder_has_entries(chosen) && folder_has_entries(old)
 }
 
 fn folder_has_entries(dir: &Path) -> bool {
@@ -559,6 +563,27 @@ mod saves_dir_tests {
             cache_dir: root.join("cache"),
             data_dir: root.join("data"),
         }
+    }
+
+    #[test]
+    fn an_empty_child_or_parent_of_the_old_saves_folder_is_warned_about() {
+        let root = scratch("empty-child");
+        let old = root.join("saves");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("slot0.sav"), b"x").unwrap();
+        let child = old.join("moved");
+        std::fs::create_dir_all(&child).unwrap();
+        assert!(super::new_saves_folder_is_empty(&child, &old), "an empty folder inside the old one");
+        let parent_only = root.join("p");
+        std::fs::create_dir_all(&parent_only).unwrap();
+        let old_in_parent = parent_only.join("saves");
+        std::fs::create_dir_all(&old_in_parent).unwrap();
+        std::fs::write(old_in_parent.join("slot0.sav"), b"x").unwrap();
+        // The parent holds the old folder, so it is not empty: no warning.
+        assert!(!super::new_saves_folder_is_empty(&parent_only, &old_in_parent));
+        // The same folder is never warned about.
+        assert!(!super::new_saves_folder_is_empty(&old, &old));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

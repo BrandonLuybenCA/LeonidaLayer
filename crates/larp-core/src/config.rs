@@ -132,15 +132,17 @@ pub fn check_saves_path(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether `a` and `b` are the same folder, or one is inside the other.
-/// Compared after resolving the part that exists, so a folder not made yet
-/// still compares, and without regard to case on Windows.
+/// Whether `a` and `b` are the same folder. Compared after resolving the
+/// part that exists, so a folder not made yet still compares, and without
+/// regard to case on Windows.
 pub fn folders_same(a: &Path, b: &Path) -> bool {
     let a = comparable_path(a);
     let b = comparable_path(b);
     a.components().count() == b.components().count() && is_same_or_inside(&a, &b)
 }
 
+/// Whether `a` and `b` are the same folder, or one is inside the other,
+/// compared as [`folders_same`] does.
 pub fn folders_overlap(a: &Path, b: &Path) -> bool {
     let a = comparable_path(a);
     let b = comparable_path(b);
