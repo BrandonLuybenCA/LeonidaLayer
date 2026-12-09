@@ -2695,17 +2695,19 @@ pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CRO
 pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
 pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
 
+/// Places a group's detours in order and stops at the first that fails, so a
+/// broken group adds no further detours. Returns how many were placed: the
+/// group works only if that is all of them. Those placed before a failure stay
+/// (a detour is not taken back) but scale by the group's value, which the
+/// settings then keep at 1.0: they run the original and multiply by one.
 fn install_population_group(
     specs: &[(&str, &larp_game::hooks::Function, usize, &AtomicUsize)],
     mut place: impl FnMut(&str, &larp_game::hooks::Function, usize, &AtomicUsize) -> bool,
-) -> bool {
-    let mut placed = 0usize;
-    for &(name, f, hook, slot) in specs {
-        if place(name, f, hook, slot) {
-            placed += 1;
-        }
-    }
-    placed == specs.len()
+) -> usize {
+    specs
+        .iter()
+        .take_while(|&&(name, f, hook, slot)| place(name, f, hook, slot))
+        .count()
 }
 
 /// Detours the title's population density getters in the image at `base` so
@@ -2738,13 +2740,20 @@ pub fn population(blake3_hex: &str, base: usize) {
         ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
         ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
     ];
-    let crowd_ok = install_population_group(&crowd_specs, &mut place);
-    let traffic_ok = install_population_group(&traffic_specs, &mut place);
+    let crowd_placed = install_population_group(&crowd_specs, &mut place);
+    let traffic_placed = install_population_group(&traffic_specs, &mut place);
+    let (crowd_ok, traffic_ok) = (crowd_placed == crowd_specs.len(), traffic_placed == traffic_specs.len());
     if !crowd_ok {
-        tracing::warn!("hook: crowd population hooks incomplete; crowd_density stays locked at 1.0");
+        tracing::warn!(
+            "hook: crowd population hooks incomplete ({crowd_placed} of {} placed, the rest skipped); crowd_density stays locked at 1.0",
+            crowd_specs.len()
+        );
     }
     if !traffic_ok {
-        tracing::warn!("hook: traffic population hooks incomplete; traffic_density stays locked at 1.0");
+        tracing::warn!(
+            "hook: traffic population hooks incomplete ({traffic_placed} of {} placed, the rest skipped); traffic_density stays locked at 1.0",
+            traffic_specs.len()
+        );
     }
     larp_hle::population::mark_hooked(crowd_ok, traffic_ok);
     larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
@@ -3159,9 +3168,16 @@ mod tests {
         const F: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
         let specs = [("a", &F, 1, &S0), ("b", &F, 2, &S1), ("c", &F, 3, &S2)];
 
-        assert!(install_population_group(&specs, |_, _, _, _| true));
-        assert!(!install_population_group(&specs, |name, _, _, _| name != "b"));
-        assert!(!install_population_group(&specs, |_, _, _, _| false));
+        assert_eq!(install_population_group(&specs, |_, _, _, _| true), specs.len());
+        // The install stops at the first failure: nothing after "b" is tried.
+        let mut tried = Vec::new();
+        let placed = install_population_group(&specs, |name, _, _, _| {
+            tried.push(name.to_owned());
+            name != "b"
+        });
+        assert_eq!(placed, 1);
+        assert_eq!(tried, ["a", "b"]);
+        assert_eq!(install_population_group(&specs, |_, _, _, _| false), 0);
     }
 
     #[test]
