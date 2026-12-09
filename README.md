@@ -1,5 +1,12 @@
 # LarpCity (`larp`)
 
+<div align="center">
+  <a href="https://git.gtahub.st/gamingwithhomie69/larpcity">
+    <img src="https://img.shields.io/badge/%F0%9F%9A%80_PROJECT_MOVING_TO-GtaHub-7B2CBF?style=for-the-badge&logo=git&logoColor=white" alt="Project moving to GtaHub" />
+  </a>
+  <p><strong>Development is moving to GtaHub.</strong> Visit the new repository for continued development and updates.</p>
+</div>
+
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
