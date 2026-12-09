@@ -123,11 +123,11 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -598,6 +598,8 @@ fn emit_forms(
         WAVE64_FORMS_BUILT.with(|b| b.set(0));
         // The program in two other forms: without its early-outs, and
         // without any branch that only skips code no lane is left for.
+        // `bit` marks the forms built, for the tests (`WAVE64_FORMS_BUILT`).
+        #[cfg_attr(not(test), allow(unused_variables))]
         let form = |bit: u32, p: Option<ir::Program>| {
             p.and_then(|p| {
                 #[cfg(test)]
@@ -725,7 +727,7 @@ fn emit_forms(
         // waves (its pipeline fails, E_INVALIDARG on an RTX 5070), so it never runs either
         // way. On an RTX 5070 this brings `CS_Tiling_Generate_Opaque` and `CS_Visibility` to
         // 32 lanes.
-        let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
+        let deep = deep.get_or_insert_with(|| form(4, ir::without_skips(p, true)));
         let bases = [
             deep.as_ref().map(|f| (&f.0, &f.1, &f.2, &f.3)),
             forms[1].as_ref().map(|f| (&f.0, &f.1, &f.2, &f.3)),
@@ -1241,7 +1243,7 @@ thread_local! {
 mod tests {
     use super::*;
     use crate::dxbc::Container;
-    use crate::native::{ComputeIo, RootParam, RootType, StageIo, UsedResource};
+    use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
 
     #[test]
     fn wave64_early_out_fallback_succeeds_and_skips_second_form() {
@@ -1323,9 +1325,11 @@ mod tests {
         set_host_max_wave(32);
         let shader = emit(&c, &native, &p, &st, &io, &res).expect("wave64 early-out fallback succeeds");
         assert!(!shader.dxil.is_empty());
+        // On `main` since #432 this program can make 32 lanes before any wave64 form is
+        // tried (0); whichever path it takes, neither forms[1] nor `deep` is built.
         assert_eq!(
-            WAVE64_FORMS_BUILT.with(|b| b.get()),
-            1,
+            WAVE64_FORMS_BUILT.with(|b| b.get()) & !1,
+            0,
             "forms[0] (without_early_outs) should succeed and skip building forms[1]/deep"
         );
     }
