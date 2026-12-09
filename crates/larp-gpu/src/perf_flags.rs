@@ -170,6 +170,12 @@ pub fn set_reflex_sleep(on: bool) {
     REFLEX_SLEEP.set(on);
 }
 
+/// Whether to install the title's native fence wait detour on supported builds.
+pub fn opt_fence_wait() -> bool {
+    static OPT_FENCE_WAIT: LiveFlag = LiveFlag::new();
+    OPT_FENCE_WAIT.get("LARP_OPT_FENCE_WAIT", true, "title fence wait")
+}
+
 #[inline]
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     OPT_SKIP_UNTOUCHED_LISTS.get(
