@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{CodeKey, ProgramFacts, code_key, rules_for};
 
 /// First 8 bytes (big-endian) of `c`'s BLAKE3 digest.
 pub fn container_hash(c: &Container<'_>) -> u64 {
@@ -114,9 +114,9 @@ pub fn static_rules_for(c: &Container<'_>, hash: u64) -> [u8; 32] {
     by_hash::static_rules_for(c, hash)
 }
 
-/// Full [`rules_for`] digest given a known `(code.len(), code_key(&code))`.
-pub fn rules_for_with_code(c: &Container<'_>, hash: u64, code: Option<(u32, u64)>) -> [u8; 32] {
-    by_hash::rules_for_with_code(c, hash, code)
+/// Full [`rules_for`] digest given a known [`CodeKey`] and the program's [`ProgramFacts`].
+pub fn rules_for_with_code(c: &Container<'_>, hash: u64, code: Option<CodeKey>, facts: ProgramFacts) -> [u8; 32] {
+    by_hash::rules_for_with_code(c, hash, code, facts)
 }
 pub mod sites;
 mod container;
@@ -138,11 +138,11 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};

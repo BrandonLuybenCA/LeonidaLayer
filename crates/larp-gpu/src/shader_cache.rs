@@ -52,7 +52,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
@@ -70,7 +70,6 @@ fn build() -> &'static [u8; 32] {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the
@@ -82,6 +81,10 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        // And whether the host is NVIDIA's, whose graphics stages read user
+        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -116,8 +119,14 @@ struct CachedEntry {
     shader: HostShader,
     meta: NativeMeta,
     code_key: Option<(u32, u64)>,
+    /// What the rules' scoped tags read of the program ([`emit::ProgramFacts`]).
+    facts: emit::ProgramFacts,
     rules: [u8; 32],
 }
+
+/// What [`cached_with`] translates on a miss: the translation, its metadata, and what
+/// [`emit::rules_for_with_code`] needs to check the entry's rules on a hit.
+type Translated = (HostShader, NativeMeta, Option<(u32, u64)>, emit::ProgramFacts, [u8; 32]);
 
 /// Single-pass inspection of a console program's GFX10 ISA for buffer, raw-address,
 /// and image stores/atomics.
@@ -235,7 +244,7 @@ fn translate_cold(
     hash64: u64,
     quad_masked: bool,
     with_diag: bool,
-) -> Result<(HostShader, NativeMeta, Option<(u32, u64)>, [u8; 32]), String> {
+) -> Result<Translated, String> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or_else(|| larp_shader::ShaderError::Malformed("no DXIL part").to_string())?;
@@ -253,11 +262,12 @@ fn translate_cold(
     let code_key = u32::try_from(native.code.len())
         .ok()
         .map(|len| (len, emit::code_key(&native.code)));
-    let rules = emit::rules_for_with_code(c, hash64, code_key);
+    let facts = emit::ProgramFacts::of(Some(native), emit::host_uses_wave32());
+    let rules = emit::rules_for_with_code(c, hash64, code_key, facts);
     let (shader, diag) =
         emit::translate_native(c, hash64, native, quad_masked, with_diag).map_err(|e| e.to_string())?;
     let meta = native_meta(&programs, diag);
-    Ok((shader, meta, code_key, rules))
+    Ok((shader, meta, code_key, facts, rules))
 }
 
 fn translation(
@@ -287,7 +297,7 @@ fn translation(
             || translate_cold(&c, hash64, quad_masked, with_diag),
         ),
         None => {
-            let (shader, meta, _, _) = translate_cold(&c, hash64, quad_masked, with_diag)?;
+            let (shader, meta, _, _, _) = translate_cold(&c, hash64, quad_masked, with_diag)?;
             Ok((shader, meta))
         }
     }
@@ -304,8 +314,9 @@ impl Converter for KeyConverter {
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts.
         // Version 2 was VSH1 (HostShader only; required XBCH inflate + ISA decode on hits).
-        // Version 3 is VSH2 (HostShader + compact NativeMeta + code rule verification).
-        3
+        // Version 3 was VSH2 (HostShader + compact NativeMeta + code rule verification).
+        // Version 4 keeps the program's `ProgramFacts` with it, for the scoped rule tags.
+        4
     }
     fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
         unreachable!("shader cache streams inputs via get_or_insert_with")
@@ -327,7 +338,7 @@ fn cached_with(
     c: &Container<'_>,
     hash64: u64,
     container: &[u8],
-    translate_fn: impl FnOnce() -> Result<(HostShader, NativeMeta, Option<(u32, u64)>, [u8; 32]), String>,
+    translate_fn: impl FnOnce() -> Result<Translated, String>,
 ) -> Result<(HostShader, NativeMeta), String> {
     let static_rules = emit::static_rules_for(c, hash64);
     let wave_byte = [u8::from(wave32)];
@@ -342,14 +353,14 @@ fn cached_with(
             &key,
             |bytes| {
                 let entry = decode_entry(bytes)?;
-                let expected = emit::rules_for_with_code(c, hash64, entry.code_key);
+                let expected = emit::rules_for_with_code(c, hash64, entry.code_key, entry.facts);
                 (entry.rules == expected).then_some((entry.shader, entry.meta))
             },
             || {
-                let (shader, meta, code_key, rules) = translate_fn().map_err(anyhow::Error::msg)?;
+                let (shader, meta, code_key, facts, rules) = translate_fn().map_err(anyhow::Error::msg)?;
                 let bytes = {
                     let _zone = larp_tracy::zone!("shader cache: encode");
-                    encode_entry(&shader, &meta, code_key, &rules)
+                    encode_entry(&shader, &meta, code_key, facts, &rules)
                 };
                 Ok(((shader, meta), bytes))
             },
@@ -426,6 +437,7 @@ fn encode_entry(
     s: &HostShader,
     meta: &NativeMeta,
     code_key: Option<(u32, u64)>,
+    facts: emit::ProgramFacts,
     rules: &[u8; 32],
 ) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
@@ -508,7 +520,8 @@ fn encode_entry(
         | (u32::from(meta.depth_first) << 3)
         | (u32::from(meta.threads.is_some()) << 4)
         | (u32::from(meta.diag.is_some()) << 5)
-        | (u32::from(code_key.is_some()) << 6);
+        | (u32::from(code_key.is_some()) << 6)
+        | (u32::from(facts.bits()) << 8);
     word(&mut out, flags);
     if let Some(threads) = meta.threads {
         for n in threads {
@@ -627,9 +640,10 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
     }
 
     let flags = r.word()?;
-    if flags & !0x7F != 0 {
+    if flags & !0x1F7F != 0 {
         return None;
     }
+    let facts = emit::ProgramFacts::from_bits((flags >> 8) as u8)?;
     let threads = if flags & (1 << 4) != 0 {
         Some([r.word()?, r.word()?, r.word()?])
     } else {
@@ -697,6 +711,7 @@ fn decode_entry(bytes: &[u8]) -> Option<CachedEntry> {
             diag,
         },
         code_key,
+        facts,
         rules,
     })
 }
@@ -742,7 +757,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
                     depth_first: false,
                     diag: None,
                 };
-                Ok((shader, meta, None, [0; 32]))
+                Ok((shader, meta, None, emit::ProgramFacts::from_bits(0).expect("no facts"), [0; 32]))
             },
         )
         .expect("load shader translation")
@@ -901,13 +916,15 @@ mod tests {
         let (shader, meta) = sample_shader_and_meta();
         let code_key = Some((704, 0x38bf_6bf8_a176_2414));
         let rules = [0x5Au8; 32];
-        let encoded = encode_entry(&shader, &meta, code_key, &rules);
+        let facts = emit::ProgramFacts::from_bits(0b1_0101).expect("valid facts");
+        let encoded = encode_entry(&shader, &meta, code_key, facts, &rules);
         assert_eq!(&encoded[..4], b"VSH2");
 
         let decoded = decode_entry(&encoded).expect("valid VSH2 must decode");
         assert_eq!(decoded.shader, shader);
         assert_eq!(decoded.meta, meta);
         assert_eq!(decoded.code_key, code_key);
+        assert_eq!(decoded.facts, facts);
         assert_eq!(decoded.rules, rules);
 
         // Corruptions / older headers must be rejected cleanly.
@@ -974,9 +991,10 @@ mod tests {
         let cc = Container::parse(&corrupt).unwrap();
         let ch = emit::container_hash(&cc);
         let ck = Some((2048u32, 0xCAFE_BABEu64));
-        let expected_rules = emit::rules_for_with_code(&cc, ch, ck);
+        let facts = emit::ProgramFacts::from_bits(0).expect("no facts");
+        let expected_rules = emit::rules_for_with_code(&cc, ch, ck, facts);
         let (sample_shader, sample_meta) = sample_shader_and_meta();
-        let vsh2 = encode_entry(&sample_shader, &sample_meta, ck, &expected_rules);
+        let vsh2 = encode_entry(&sample_shader, &sample_meta, ck, facts, &expected_rules);
 
         let key = CacheKey::from_parts(
             &KeyConverter { id: "shader.dxil" },
@@ -1002,7 +1020,7 @@ mod tests {
         assert_eq!(warm_meta, sample_meta);
 
         // 3) Stale stored rules digest invalidates the entry even on warm path.
-        let stale = encode_entry(&sample_shader, &sample_meta, ck, &[0x99u8; 32]);
+        let stale = encode_entry(&sample_shader, &sample_meta, ck, facts, &[0x99u8; 32]);
         std::fs::write(&path, &stale).unwrap();
         let translated = AtomicUsize::new(0);
         let (updated_shader, _) = cached_with(
@@ -1016,7 +1034,7 @@ mod tests {
             &corrupt,
             || {
                 translated.fetch_add(1, Ordering::Relaxed);
-                Ok((sample_shader.clone(), sample_meta.clone(), ck, expected_rules))
+                Ok((sample_shader.clone(), sample_meta.clone(), ck, facts, expected_rules))
             },
         )
         .unwrap();
@@ -1156,7 +1174,7 @@ mod tests {
                     depth_first: false,
                     diag: None,
                 };
-                Ok(encode_entry(&shader, &meta, None, &[0; 32]))
+                Ok(encode_entry(&shader, &meta, None, emit::ProgramFacts::from_bits(0).expect("no facts"), &[0; 32]))
             }
         }
 
