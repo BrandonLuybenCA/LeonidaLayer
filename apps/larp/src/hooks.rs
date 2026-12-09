@@ -886,7 +886,13 @@ fn walk_record_set(h: &RecordSetHead, rd: impl Fn(u64) -> [u8; 16]) -> Option<Ve
     (pos == end).then_some(recs)
 }
 
-/// Chooses the oldest live records to kill so remaining live bytes are at most `keep`.
+/// The type of record the hooked pusher writes: the only type the guard kills.
+const RECORD_SET_OWN_TYPE: u8 = 0x1a;
+
+/// Chooses the oldest live type-`0x1a` records to kill so remaining live bytes
+/// are at most `keep`. Live records of other types belong to other systems:
+/// they are counted as kept and never killed. Returns the kill list and the
+/// live bytes left after it.
 fn oldest_live_to_kill(recs: &[(u64, u8, u8)], keep: u32) -> (Vec<u64>, u32) {
     let mut live: u32 = recs.iter().filter(|r| r.2 != 0).map(|r| u32::from(r.1)).sum();
     let mut kill = Vec::new();
@@ -894,7 +900,7 @@ fn oldest_live_to_kill(recs: &[(u64, u8, u8)], keep: u32) -> (Vec<u64>, u32) {
         if live <= keep {
             break;
         }
-        if ty != 0 {
+        if ty == RECORD_SET_OWN_TYPE {
             kill.push(at);
             live -= u32::from(size);
         }
@@ -905,19 +911,23 @@ fn oldest_live_to_kill(recs: &[(u64, u8, u8)], keep: u32) -> (Vec<u64>, u32) {
 #[derive(Debug, PartialEq, Eq)]
 enum RecordSetTrimPlan {
     Broken,
-    DeadEnough,
-    Kill(Vec<u64>),
+    /// Kill these records (possibly none), then compact the set.
+    Trim(Vec<u64>),
 }
 
+/// What to do with a set whose `used` is near the 16-bit limit. Dead records
+/// still count in `used` until the set is compacted, so the set is always
+/// compacted; records are killed only when the live bytes alone would not
+/// leave room for the push.
 fn plan_record_set_trim(h: &RecordSetHead, rd: impl Fn(u64) -> [u8; 16]) -> RecordSetTrimPlan {
     let Some(recs) = walk_record_set(h, rd) else {
         return RecordSetTrimPlan::Broken;
     };
     let live: u32 = recs.iter().filter(|r| r.2 != 0).map(|r| u32::from(r.1)).sum();
     if live + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR {
-        return RecordSetTrimPlan::DeadEnough;
+        return RecordSetTrimPlan::Trim(Vec::new());
     }
-    RecordSetTrimPlan::Kill(oldest_live_to_kill(&recs, RECORD_SET_KEEP).0)
+    RecordSetTrimPlan::Trim(oldest_live_to_kill(&recs, RECORD_SET_KEEP).0)
 }
 
 /// Compares every expected instruction sequence against the mapped image at `base`
@@ -974,8 +984,7 @@ unsafe fn handle_near_record_set_overflow(c: u64) {
                 }
                 None
             }
-            RecordSetTrimPlan::DeadEnough => None,
-            RecordSetTrimPlan::Kill(kill) => (!kill.is_empty()).then_some((kill, before)),
+            RecordSetTrimPlan::Trim(kill) => Some((kill, before)),
         }
     }));
 
@@ -1210,7 +1219,7 @@ mod record_set_guard_tests {
         let (buf, head) = build_set(&specs, 0xFFE0);
         let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
         assert_eq!(recs.len(), 1364);
-        let RecordSetTrimPlan::Kill(kill) = plan_record_set_trim(&head, reader(&buf, head.base)) else {
+        let RecordSetTrimPlan::Trim(kill) = plan_record_set_trim(&head, reader(&buf, head.base)) else {
             panic!("expected trim plan at brink");
         };
         let remaining_live = u32::from(head.used) - (kill.len() as u32) * RECORD_SET_PUSH_BYTES;
@@ -1224,14 +1233,14 @@ mod record_set_guard_tests {
     }
 
     #[test]
-    fn dead_records_prevent_unnecessary_trim_and_are_skipped() {
-        // Enough dead records so live bytes + 0x30 stay <= 0xFF00 -> no trim needed.
+    fn dead_records_prevent_unnecessary_kills_and_are_skipped() {
+        // Enough dead records so live bytes + 0x30 stay <= 0xFF00: compact only, kill nothing.
         let mut mostly_dead = vec![(0x30u8, 0x00u8); 100];
         mostly_dead.extend(std::iter::repeat_n((0x30u8, 0x1Au8), 1264));
         let (buf, head) = build_set(&mostly_dead, 0xFFE0);
         assert_eq!(
             plan_record_set_trim(&head, reader(&buf, head.base)),
-            RecordSetTrimPlan::DeadEnough
+            RecordSetTrimPlan::Trim(Vec::new())
         );
 
         // Mixed live/dead still over 0xFF00 live bytes: dead records are never killed.
@@ -1247,6 +1256,41 @@ mod record_set_guard_tests {
         assert!(!kill.contains(&dead_oldest));
         assert!(!kill.contains(&dead_second_oldest));
         assert_eq!(kill[0], recs[1361].0);
+    }
+
+    #[test]
+    fn a_dead_heavy_set_near_capacity_is_still_compacted() {
+        // `used` is at the brink but nearly every record is dead: the old
+        // plan returned "dead enough" and skipped compaction, so `used`
+        // stayed at the brink. The set must be compacted (with no kills).
+        let mut specs = vec![(0x30u8, 0x00u8); 1360];
+        specs.extend(std::iter::repeat_n((0x30u8, 0x1Au8), 4));
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        assert!(u32::from(head.used) + RECORD_SET_PUSH_BYTES > 0xFF00);
+        assert_eq!(
+            plan_record_set_trim(&head, reader(&buf, head.base)),
+            RecordSetTrimPlan::Trim(Vec::new())
+        );
+    }
+
+    #[test]
+    fn only_type_0x1a_records_are_killed_in_a_mixed_set() {
+        // Oldest half is another system's type 0x05, newest half type 0x1a.
+        let mut specs = vec![(0x30u8, 0x1Au8); 682];
+        specs.extend(std::iter::repeat_n((0x30u8, 0x05u8), 682));
+        let (buf, head) = build_set(&specs, 0xFFE0);
+        let recs = walk_record_set(&head, reader(&buf, head.base)).unwrap();
+        let RecordSetTrimPlan::Trim(kill) = plan_record_set_trim(&head, reader(&buf, head.base)) else {
+            panic!("expected a trim plan");
+        };
+        assert!(!kill.is_empty());
+        for at in &kill {
+            let ty = recs.iter().find(|r| r.0 == *at).unwrap().2;
+            assert_eq!(ty, 0x1A, "killed a record of type {ty:#x}");
+        }
+        // Type 0x05 bytes count as kept, so the kill stops once the total fits.
+        let (_, remaining) = oldest_live_to_kill(&recs, RECORD_SET_KEEP);
+        assert!(remaining <= RECORD_SET_KEEP);
     }
 
     #[test]
