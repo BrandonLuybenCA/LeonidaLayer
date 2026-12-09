@@ -1,9 +1,10 @@
 name: Release integrity
 
-# Anyone with write access can edit a published release, including replacing its zips.
-# This compares every release asset's SHA-256 digest (from the GitHub API) with
-# .github/release-checksums.txt on main, and opens an issue when an asset changed,
-# appeared or disappeared.
+# Anyone with write access can edit a published MUTABLE release, including replacing its zips.
+# Releases published with immutable releases on (v1.2.4 and later) can't be changed, so only
+# the older mutable ones are checked: each asset's SHA-256 digest (from the GitHub API) is
+# compared with .github/release-checksums.txt on main, and an issue is opened when an asset
+# changed, appeared or disappeared.
 
 on:
   schedule:
@@ -37,41 +38,47 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          grep -v '^#' .github/release-checksums.txt | grep -v '^[[:space:]]*$' | sort > expected.txt
+          # TAB-separated throughout, so an asset name with spaces stays one field.
+          grep -v '^#' .github/release-checksums.txt | grep -v '^[[:space:]]*$' | LC_ALL=C sort > expected.tsv
+          # Immutable releases (GitHub enforces that their assets never change) are skipped.
           gh api --paginate "repos/$REPO/releases" \
-            --jq '.[] | . as $r | .assets[] | "\($r.tag_name) \(.name) \(.digest // "none") \(.uploader.login)"' \
-            | sort > live-with-uploader.txt
-          cut -d' ' -f1-3 live-with-uploader.txt | sort > live.txt
-          # Tags that have recorded lines: every asset there must match exactly.
-          cut -d' ' -f1 expected.txt | sort -u > recorded-tags.txt
-          awk 'NR==FNR{t[$1]=1;next} ($1 in t)' recorded-tags.txt live.txt | sort > live-recorded.txt
-          comm -23 expected.txt live-recorded.txt > missing-or-changed.txt
-          comm -13 expected.txt live-recorded.txt > new-or-changed.txt
-          # Releases with no recorded lines yet (new releases): reported, not a failure.
-          awk 'NR==FNR{t[$1]=1;next} !($1 in t){print $1}' recorded-tags.txt live.txt | sort -u > unrecorded-tags.txt
+            --jq '.[] | select(.immutable != true) | . as $r | .assets[] | [$r.tag_name, .name, (.digest // ""), .uploader.login] | @tsv' \
+            | LC_ALL=C sort > live-all.tsv
+          # Assets the API gives no digest for cannot be compared: listed as a warning, never a failure.
+          awk -F'\t' '$3==""' live-all.tsv > no-digest.tsv
+          awk -F'\t' -v OFS='\t' '$3!=""{print $1,$2,$3}' live-all.tsv | LC_ALL=C sort > live.tsv
+          cut -f1 expected.tsv | LC_ALL=C sort -u > recorded-tags.txt
+          awk -F'\t' 'NR==FNR{t[$1]=1;next} ($1 in t)' recorded-tags.txt live.tsv | LC_ALL=C sort > live-recorded.tsv
+          LC_ALL=C comm -23 expected.tsv live-recorded.tsv > missing-or-changed.tsv
+          LC_ALL=C comm -13 expected.tsv live-recorded.tsv > new-or-changed.tsv
+          # Mutable releases with no recorded lines: reported, not a failure.
+          awk -F'\t' 'NR==FNR{t[$1]=1;next} !($1 in t){print $1}' recorded-tags.txt live-all.tsv | LC_ALL=C sort -u > unrecorded-tags.txt
           {
-            echo "## Release integrity"
+            echo "## Release integrity (mutable releases only)"
             echo
-            if [ -s missing-or-changed.txt ] || [ -s new-or-changed.txt ]; then
+            if [ -s missing-or-changed.tsv ] || [ -s new-or-changed.tsv ]; then
               echo "**Mismatch.** Recorded lines with no matching asset (removed or replaced):"
-              echo '```'; cat missing-or-changed.txt; echo '```'
+              echo '```'; cat missing-or-changed.tsv; echo '```'
               echo "Live assets with no matching recorded line (added or replaced), with uploader:"
               echo '```'
-              while read -r tag name digest; do
-                grep -F "$tag $name $digest " live-with-uploader.txt || echo "$tag $name $digest"
-              done < new-or-changed.txt
+              awk -F'\t' 'NR==FNR{k[$1 FS $2 FS $3]=1;next} (($1 FS $2 FS $3) in k)' new-or-changed.tsv live-all.tsv
               echo '```'
             else
               echo "All recorded release assets match."
             fi
+            if [ -s no-digest.tsv ]; then
+              echo
+              echo "Assets the API returned no digest for (not compared):"
+              echo '```'; cat no-digest.tsv; echo '```'
+            fi
             if [ -s unrecorded-tags.txt ]; then
               echo
-              echo "Releases with no recorded digests yet (add their lines to \`.github/release-checksums.txt\`):"
+              echo "Mutable releases with no recorded digests (add their lines to \`.github/release-checksums.txt\`):"
               sed 's/^/- /' unrecorded-tags.txt
             fi
           } > report.md
           cat report.md >> "$GITHUB_STEP_SUMMARY"
-          if [ -s missing-or-changed.txt ] || [ -s new-or-changed.txt ]; then
+          if [ -s missing-or-changed.tsv ] || [ -s new-or-changed.tsv ]; then
             echo "mismatch=true" >> "$GITHUB_OUTPUT"
           else
             echo "mismatch=false" >> "$GITHUB_OUTPUT"
