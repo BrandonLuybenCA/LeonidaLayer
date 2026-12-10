@@ -32,9 +32,11 @@
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
-//!   slowly, so nothing here moves it; the player can ask for coarser
-//!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
-//!   title then streams by its own level choice;
+//!   slowly, so nothing here moves the budget; the player can ask for
+//!   coarser streamed textures (the texture detail, [`ask_texture_drop`]),
+//!   which the title then streams by its own level choice, and when the
+//!   use stays over the target the layer steps that detail down on its own
+//!   ([`AutoDrop`]) and back up once the use calms;
 //! - the rest is required and is never refused.
 //!
 //! What was given up is counted in every build and said with the account's
@@ -172,10 +174,14 @@ fn look() -> (Option<Figures>, u64) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
-    (l.frame, l.at) = (frame, Some(Instant::now()));
+    let now = Instant::now();
+    (l.frame, l.at) = (frame, Some(now));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
+    if let Some(f) = l.figures {
+        if f.used > f.target() {
+            add(LOOKS_OVER, 1);
+        }
+        auto_tick(f.used > f.target());
     }
     (l.figures, l.heaps)
 }
@@ -192,34 +198,159 @@ pub(crate) fn last_figures() -> Option<Figures> {
     LOOK.try_lock().ok()?.figures
 }
 
-/// The texture detail the player asked for (`larp_game` `settings.rs`
+/// The texture detail in effect (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
 /// replaced whole by one that takes this many bands off its answer
 /// (`apps/larp` `hooks.rs` `stream_band`); the title then drops the
 /// levels through its own jobs and sets its own views. Textures loaded
-/// whole with their resource have no bands and keep every level.
+/// whole with their resource have no bands and keep every level. The level
+/// in effect is the coarser of the player's setting ([`ask_texture_drop`])
+/// and the automatic level ([`AutoDrop`]).
 static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+
+/// The player's own texture detail ([`ask_texture_drop`]), apart from the
+/// automatic level: the level in effect is the coarser of the two, so the
+/// automatic drop never takes back what the player asked for, and never
+/// steps below it when the use calms.
+static PLAYER_DROP: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the title's band choice is the layer's (`stream_band` placed).
 static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The player's texture detail: `levels` below the title's choice.
+/// The player's texture detail: `levels` below the title's choice. The
+/// level in effect is the coarser of this and the automatic level
+/// ([`apply_texture_drop`]).
 pub fn ask_texture_drop(levels: u32) {
     let levels = levels.min(MOST_TEXTURE_DROP);
-    if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
-        tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
-    }
+    PLAYER_DROP.store(u64::from(levels), Relaxed);
+    apply_texture_drop("the player's setting");
 }
 
 /// The most levels [`ask_texture_drop`] takes: the bands are four, and the
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
-/// The levels below the title's choice; read at every band the title
-/// chooses.
+/// The levels below the title's choice in effect now — the player's
+/// setting, or the automatic level where that is coarser; read at every
+/// band the title chooses.
 pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
+}
+
+/// The level in effect from the player's setting and the automatic level:
+/// the coarser of the two, at most [`MOST_TEXTURE_DROP`].
+fn applied_level(player: u32, auto: u32) -> u32 {
+    player.max(auto).min(MOST_TEXTURE_DROP)
+}
+
+/// Set the level in effect from the player's setting and the automatic
+/// level; logs when the level in effect moves, with why it moved.
+fn apply_texture_drop(reason: &str) {
+    let auto = AUTO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    apply_locked(&auto, reason);
+}
+
+/// [`apply_texture_drop`] with the controller already locked, so its level
+/// cannot move under us while the step is applied.
+fn apply_locked(auto: &AutoDrop, reason: &str) {
+    let applied = applied_level(PLAYER_DROP.load(Relaxed) as u32, auto.level);
+    if TEXTURE_DROP.swap(u64::from(applied), Relaxed) != u64::from(applied) {
+        tracing::info!("card memory: streamed textures {applied} levels below the title's choice ({reason})");
+    }
+}
+
+/// How long the use must stay over the target before the streamed
+/// textures step a level down, and how long under it before they step back
+/// up. Down is quick, up is slow: stepping back up too soon would flap
+/// between the two while the use hovers at the target.
+const AUTO_DOWN_AFTER: Duration = Duration::from_millis(1500);
+const AUTO_UP_AFTER: Duration = Duration::from_secs(5);
+
+/// The automatic texture detail: what the layer does when the card stays
+/// over its target. The kept mip textures the layer drops on its own
+/// (`crate::mips` `Store::trim`) are capped around 512 MB, and the
+/// streamed textures are the bulk of what fills the card, so when the use
+/// stays over the target this steps the streamed textures a level down —
+/// the same detail the player asks for by hand ([`ask_texture_drop`]) —
+/// and steps back up when the use calms. A brief spike under the threshold
+/// does nothing: the timer restarts whenever the state flips.
+struct AutoDrop {
+    /// The automatic level now, 0 to [`MOST_TEXTURE_DROP`].
+    level: u32,
+    /// When the current over/under state began; `None` before the first
+    /// sample.
+    since: Option<Instant>,
+    /// Whether the last sample was over the target.
+    over: bool,
+}
+
+/// What [`AutoDrop::tick`] did: the new automatic level, down or back up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoStep {
+    /// Stepped a level down, to this automatic level.
+    Down(u32),
+    /// Stepped back up, to this automatic level.
+    Up(u32),
+}
+
+impl AutoDrop {
+    fn new() -> Self {
+        Self { level: 0, since: None, over: false }
+    }
+
+    /// Advance with a fresh sample of whether the use is over the target.
+    /// `Some` when the automatic level moves: down one level after
+    /// [`AUTO_DOWN_AFTER`] over, back up one after [`AUTO_UP_AFTER`]
+    /// under; a state flip restarts the timer, so a brief spike moves
+    /// nothing.
+    fn tick(&mut self, over: bool, now: Instant) -> Option<AutoStep> {
+        match self.since {
+            Some(since) if over == self.over => {
+                let waited = now.saturating_duration_since(since);
+                if over {
+                    if self.level < MOST_TEXTURE_DROP && waited >= AUTO_DOWN_AFTER {
+                        self.level += 1;
+                        self.since = Some(now);
+                        return Some(AutoStep::Down(self.level));
+                    }
+                } else if self.level > 0 && waited >= AUTO_UP_AFTER {
+                    self.level -= 1;
+                    self.since = Some(now);
+                    return Some(AutoStep::Up(self.level));
+                }
+                None
+            }
+            _ => {
+                self.since = Some(now);
+                self.over = over;
+                None
+            }
+        }
+    }
+}
+
+static AUTO: Mutex<AutoDrop> = Mutex::new(AutoDrop::new());
+
+/// Advance the automatic texture detail with a fresh sample of whether
+/// the use is over the target; apply the step, and count it, where the
+/// automatic level moves. Called on every refresh of the figures
+/// ([`look`]), so at most once a frame.
+fn auto_tick(over: bool) {
+    let mut auto = AUTO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(step) = auto.tick(over, Instant::now()) else { return };
+    let (reason, counter) = match step {
+        AutoStep::Down(_) => (
+            format!("automatic: over the target for {} s", AUTO_DOWN_AFTER.as_secs_f32()),
+            AUTO_DOWN,
+        ),
+        AutoStep::Up(_) => (
+            format!("automatic: back up after {} s under the target", AUTO_UP_AFTER.as_secs_f32()),
+            AUTO_UP,
+        ),
+    };
+    add(counter, 1);
+    apply_locked(&auto, &reason);
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -306,7 +437,10 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// The automatic texture drop's steps: down a level, and back up.
+const AUTO_DOWN: usize = 9;
+const AUTO_UP: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -347,7 +481,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB; the automatic texture drop stepped down {} times, back up {} times",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -362,5 +496,72 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        c[AUTO_DOWN],
+        c[AUTO_UP],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_drop_steps_down_after_sustained_over_budget() {
+        let mut auto = AutoDrop::new();
+        let t0 = Instant::now();
+        assert_eq!(auto.tick(true, t0), None);
+        assert_eq!(auto.tick(true, t0 + Duration::from_millis(1499)), None);
+        assert_eq!(auto.tick(true, t0 + Duration::from_millis(1500)), Some(AutoStep::Down(1)));
+        // The next step needs another full sustained period.
+        assert_eq!(auto.tick(true, t0 + Duration::from_millis(2999)), None);
+    }
+
+    #[test]
+    fn auto_drop_steps_down_again_if_still_over_and_caps_at_two() {
+        let mut auto = AutoDrop::new();
+        let t0 = Instant::now();
+        assert_eq!(auto.tick(true, t0), None);
+        assert_eq!(auto.tick(true, t0 + Duration::from_millis(1500)), Some(AutoStep::Down(1)));
+        assert_eq!(auto.tick(true, t0 + Duration::from_millis(3000)), Some(AutoStep::Down(2)));
+        assert_eq!(auto.tick(true, t0 + Duration::from_millis(4500)), None);
+        assert_eq!(auto.tick(true, t0 + Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn auto_drop_steps_back_up_when_calm_and_never_below_zero() {
+        let mut auto = AutoDrop::new();
+        let t0 = Instant::now();
+        assert_eq!(auto.tick(true, t0), None);
+        assert_eq!(auto.tick(true, t0 + Duration::from_millis(1500)), Some(AutoStep::Down(1)));
+        assert_eq!(auto.tick(true, t0 + Duration::from_millis(3000)), Some(AutoStep::Down(2)));
+        // Under budget: the step back up is slower, 5 s from the flip.
+        assert_eq!(auto.tick(false, t0 + Duration::from_millis(3001)), None);
+        assert_eq!(auto.tick(false, t0 + Duration::from_millis(8000)), None);
+        assert_eq!(auto.tick(false, t0 + Duration::from_millis(8001)), Some(AutoStep::Up(1)));
+        assert_eq!(auto.tick(false, t0 + Duration::from_millis(13000)), None);
+        assert_eq!(auto.tick(false, t0 + Duration::from_millis(13001)), Some(AutoStep::Up(0)));
+        assert_eq!(auto.tick(false, t0 + Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn auto_drop_ignores_a_brief_spike() {
+        let mut auto = AutoDrop::new();
+        let t0 = Instant::now();
+        assert_eq!(auto.tick(true, t0), None);
+        assert_eq!(auto.tick(true, t0 + Duration::from_millis(1000)), None);
+        // Back under before the threshold: no step, and the timer restarts.
+        assert_eq!(auto.tick(false, t0 + Duration::from_millis(1200)), None);
+        assert_eq!(auto.tick(true, t0 + Duration::from_millis(1300)), None);
+        assert_eq!(auto.tick(true, t0 + Duration::from_millis(2700)), None);
+        assert_eq!(auto.tick(true, t0 + Duration::from_millis(2800)), Some(AutoStep::Down(1)));
+    }
+
+    #[test]
+    fn applied_level_is_the_coarser_of_player_and_automatic() {
+        assert_eq!(applied_level(0, 0), 0);
+        assert_eq!(applied_level(1, 0), 1);
+        assert_eq!(applied_level(0, 2), 2);
+        assert_eq!(applied_level(2, 1), 2);
+        assert_eq!(applied_level(1, 2), 2);
+    }
 }
