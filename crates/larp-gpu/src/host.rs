@@ -8168,7 +8168,7 @@ impl Host {
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
@@ -8195,7 +8195,7 @@ impl Host {
                     len: send.len,
                 });
             }
-            if let Some((ref queued, ref buffer)) = heap {
+            if let Some((ref queued, ref buffer, _)) = heap {
                 for q in queued {
                     copies.push(CopyRef {
                         class: CopyClass::Heap,
@@ -8225,12 +8225,18 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
+            if let Some((queued, _buffer, dropped_own)) = heap {
                 for q in queued {
                     if q.arena.is_none() {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
                         retired_up.push(q.buffer);
                     }
+                }
+                // The copies a later copy superseded were read by no copy:
+                // their buffers of their own go back with this submission too.
+                for (buffer, len) in dropped_own {
+                    retired_bytes = retired_bytes.saturating_add(len as usize);
+                    retired_up.push(buffer);
                 }
             }
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {

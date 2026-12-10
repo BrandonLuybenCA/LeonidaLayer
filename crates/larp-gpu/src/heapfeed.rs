@@ -289,14 +289,17 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
-/// dropped before the card buffer was made and their bytes; reads of title
+/// dropped before the card buffer was made and their bytes; copies a later
+/// copy of the same bytes superseded, and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
 /// feed's lock was held by announcements.
-static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
+static COUNTS: [AtomicU64; 2 * EVENTS + 8] = [const { AtomicU64::new(0) }; 2 * EVENTS + 8];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
+const SUPERSEDED: usize = 2 * EVENTS + 6;
+const SUPERSEDED_BYTES: usize = 2 * EVENTS + 7;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -1619,12 +1622,12 @@ pub(crate) fn report(frames: f64) {
 }
 
 /// For the frame line, when the heap is fed: per frame, the copies queued
-/// and their megabytes by [`Event`], the ranges refused and dropped, and
-/// the microseconds announcements held the feed's lock. (What the copy
-/// queue was sent, and the submissions put behind it: `crate::host`
-/// `copy_line`.)
+/// and their megabytes by [`Event`], the ranges refused and dropped, the
+/// copies a later copy of the same bytes superseded, and the microseconds
+/// announcements held the feed's lock. (What the copy queue was sent, and
+/// the submissions put behind it: `crate::host` `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2 * EVENTS + 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
     }
@@ -1649,7 +1652,7 @@ pub(crate) fn line(frames: f64) {
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
+         the card buffer was made {:.2} ({:.3} MB), superseded by a later copy of the same bytes {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
          title memory that faulted {:.2}",
         w.0,
         w.1,
@@ -1673,6 +1676,8 @@ pub(crate) fn line(frames: f64) {
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
+        n(c[SUPERSEDED]),
+        mb(c[SUPERSEDED_BYTES]),
         n(c[HELD_US]),
         n(c[FAULTED]),
     );
@@ -1752,6 +1757,62 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
+/// Whether the destination range at `i` of `ranges`, in queue order, is
+/// fully covered by a later range: the later copy's bytes are what the card
+/// ends with for those bytes, since copies go to the copy queue in the order
+/// queued and the submission goes behind them all. A range only partly
+/// covered stays: its uncovered part is still needed. A range covered only
+/// by an earlier range stays too: the later copy's bytes are the fresher
+/// ones, and the earlier copy is the one superseded.
+fn superseded(ranges: &[(u64, u64)], i: usize) -> bool {
+    let (a0, a1) = (ranges[i].0, ranges[i].0.saturating_add(ranges[i].1));
+    ranges[i + 1..]
+        .iter()
+        .any(|&(b0, blen)| b0 <= a0 && a1 <= b0.saturating_add(blen))
+}
+
+/// Drops the queued copies a later queued copy fully covers, in queue order
+/// ([`superseded`]): their destination bytes are the later copy's, and no
+/// list reads them before it, so the CPU copy that filled them, their upload
+/// staging and their copy on the queue are dead work. Returns the copies to
+/// send and the ones dropped, for the caller to settle the dropped ones'
+/// staging pieces and upload buffers of their own as the drain settles the
+/// kept ones'. The ranges are the caller's `at_len` of each entry, so the
+/// test drives it without a card.
+fn drop_superseded<T>(queued: Vec<T>, at_len: impl Fn(&T) -> (u64, u64)) -> (Vec<T>, Vec<T>) {
+    let ranges: Vec<(u64, u64)> = queued.iter().map(&at_len).collect();
+    let mut kept = Vec::with_capacity(queued.len());
+    let mut dropped = Vec::new();
+    for (i, q) in queued.into_iter().enumerate() {
+        if superseded(&ranges, i) {
+            dropped.push(q);
+        } else {
+            kept.push(q);
+        }
+    }
+    (kept, dropped)
+}
+
+/// Settles the copies [`drop_superseded`] dropped, counted: their staging
+/// pieces are taken by this submission (no copy reads them now, so no
+/// submission need wait for them; their arenas are reusable once this one
+/// finishes), and the upload buffers of their own they held come back, with
+/// their bytes, for the caller to retire as it retires the kept ones'.
+fn settle_dropped(staging: &mut Staging, dropped: Vec<Queued>, number: u64) -> Vec<(ID3D12Resource, u64)> {
+    count(SUPERSEDED, dropped.len() as u64);
+    count(SUPERSEDED_BYTES, dropped.iter().map(|q| q.len).sum());
+    let mut own = Vec::new();
+    for q in dropped {
+        for _ in 0..q.pieces {
+            staging.taken(q.arena, number);
+        }
+        if q.arena.is_none() {
+            own.push((q.buffer, q.len));
+        }
+    }
+    own
+}
+
 /// Invokes `on_taken(arena)` once per original staging cut represented by
 /// `queued` (accounting for coalesced [`Queued::pieces`]).
 fn take_queued_pieces<T>(
@@ -1769,22 +1830,24 @@ fn take_queued_pieces<T>(
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource, Vec<(ID3D12Resource, u64)>)> {
+    let (queued, buffer, dropped_own) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return None;
         }
         let queued = std::mem::take(&mut feed.queued);
+        let (queued, dropped) = drop_superseded(queued, |q| (q.at, q.len));
+        let dropped_own = settle_dropped(&mut feed.staging, dropped, number);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        (queued, heap.shadow.buffer.clone(), dropped_own)
     };
     if crate::cardzones::times() {
         lie(&queued);
     }
-    Some((queued, buffer))
+    Some((queued, buffer, dropped_own))
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1792,16 +1855,18 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    let (queued, buffer, dropped_own) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return;
         }
         let queued = std::mem::take(&mut feed.queued);
+        let (queued, dropped) = drop_superseded(queued, |q| (q.at, q.len));
+        let dropped_own = settle_dropped(&mut feed.staging, dropped, number);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        (queued, heap.shadow.buffer.clone(), dropped_own)
     };
     if crate::cardzones::times() {
         lie(&queued);
@@ -1826,6 +1891,11 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+    // The dropped copies' buffers of their own were read by no copy: retire
+    // them with this submission too.
+    for (buffer, _) in dropped_own {
+        crate::host::retire(buffer);
     }
 }
 
@@ -2026,6 +2096,91 @@ mod tests {
         assert_eq!(waiting, [0, 0]);
         assert_eq!(taken_per_arena, cuts_per_arena);
         assert_eq!(taken_none, standalone_cuts);
+    }
+
+    #[test]
+    fn superseded_drops_only_copies_a_later_copy_fully_covers() {
+        // Exact duplicate: the earlier one is dead, the later one (fresher bytes) stays.
+        assert!(superseded(&[(0, 100), (0, 100)], 0));
+        assert!(!superseded(&[(0, 100), (0, 100)], 1));
+        // Contained in a later, larger copy.
+        assert!(superseded(&[(50, 50), (0, 200)], 0));
+        // Only partly covered by a later copy: the uncovered part is still needed.
+        assert!(!superseded(&[(0, 100), (50, 100)], 0));
+        assert!(!superseded(&[(50, 100), (0, 100)], 0));
+        // Covered only by an earlier copy: the later copy's bytes are fresher, it stays.
+        assert!(!superseded(&[(0, 200), (50, 50)], 1));
+        // Adjacent, not overlapping.
+        assert!(!superseded(&[(0, 100), (100, 100)], 0));
+        // Covered by the union of two later copies, but by neither alone: stays.
+        assert!(!superseded(&[(0, 100), (0, 50), (50, 50)], 0));
+        // A chain: A in B, B in C — both A and B drop, C stays.
+        assert!(superseded(&[(10, 10), (0, 100), (0, 200)], 0));
+        assert!(superseded(&[(10, 10), (0, 100), (0, 200)], 1));
+        assert!(!superseded(&[(10, 10), (0, 100), (0, 200)], 2));
+        // A single copy has no later copy to cover it.
+        assert!(!superseded(&[(0, 100)], 0));
+    }
+
+    #[test]
+    fn drop_superseded_keeps_uncovered_copies_and_settles_dropped_pieces() {
+        // Fake entries in queue order, as `drop_superseded`'s caller sees them.
+        struct Entry {
+            arena: Option<usize>,
+            at: u64,
+            len: u64,
+            pieces: u32,
+        }
+        let mut waiting = [0u32; 2];
+        let mut queued: Vec<Entry> = Vec::new();
+        let mut push = |arena: Option<usize>, at: u64, len: u64| {
+            if let Some(i) = arena {
+                waiting[i] += 1;
+            }
+            queued.push(Entry { arena, at, len, pieces: 1 });
+        };
+        // Exact duplicate announced twice: the first is dead.
+        push(Some(0), 0x1000, 256);
+        push(Some(0), 0x1000, 256);
+        // Contained in the next, larger announcement.
+        push(Some(0), 0x2000, 128);
+        push(Some(0), 0x1F00, 512);
+        // Only partly covered by a later copy: stays.
+        push(Some(1), 0x4000, 256);
+        push(Some(1), 0x4100, 256);
+        // Adjacent: stays.
+        push(Some(1), 0x5000, 256);
+        push(Some(1), 0x5100, 256);
+
+        let (kept, dropped) = drop_superseded(queued, |e| (e.at, e.len));
+        assert_eq!(
+            kept.iter().map(|e| e.at).collect::<Vec<_>>(),
+            vec![0x1000, 0x1F00, 0x4000, 0x4100, 0x5000, 0x5100]
+        );
+        assert_eq!(dropped.iter().map(|e| e.at).collect::<Vec<_>>(), vec![0x1000, 0x2000]);
+
+        // The drain settles every entry's pieces exactly once: the kept ones'
+        // through `take_queued_pieces`, the dropped ones' as `settle_dropped`
+        // does (one `taken` per piece), so no arena waits forever or underflows.
+        let mut taken = [0u32; 2];
+        take_queued_pieces(&kept, |e| (e.arena, e.pieces), |arena| {
+            if let Some(i) = arena {
+                assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
+                waiting[i] -= 1;
+                taken[i] += 1;
+            }
+        });
+        for e in &dropped {
+            for _ in 0..e.pieces {
+                if let Some(i) = e.arena {
+                    assert!(waiting[i] > 0, "Staging::taken underflow on arena {i}");
+                    waiting[i] -= 1;
+                    taken[i] += 1;
+                }
+            }
+        }
+        assert_eq!(waiting, [0, 0]);
+        assert_eq!(taken, [4, 4]);
     }
 
     #[test]
