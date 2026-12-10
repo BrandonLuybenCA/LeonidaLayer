@@ -16,7 +16,7 @@ LarpCity already works. LeonidaLayer focuses on the three things that cost the m
 2. **Memory** — a lower RAM / VRAM footprint, so it runs well on more machines.
 3. **Load times** — faster startup and less hitching while the game streams.
 
-**Status: early days.** The fork is fresh and the optimization work is starting now. This is not a finished product yet — if you want to play today, use [LarpCity's releases](https://github.com/larpcity/larp/releases/latest). LeonidaLayer's own releases will land here as the work lands.
+**Status: early days for this fork.** LarpCity itself is released — **v1.3.0 is out right now**, grab it to play today. LeonidaLayer has no releases of its own yet because the optimization work is just starting; its own releases will land here as the work lands.
 
 ---
 
@@ -36,7 +36,7 @@ Then follow the [setup guide](docs/setup-and-quickstart.md) — point it at your
 
 **B. Use a LarpCity release as the base**
 
-Download the **FULL** zip from [LarpCity's latest release](https://github.com/larpcity/larp/releases/latest), extract it, run `configure.cmd` once (point it at your own game folder), then `series-s.cmd` (8–12 GB VRAM) or `series-x.cmd` (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — input is held until compilation finishes.
+Download the **FULL** zip from [LarpCity's latest release](https://github.com/larpcity/larp/releases/latest) (**v1.3.0**), extract it, run `configure.cmd` once (point it at your own game folder), then `series-s.cmd` (8–12 GB VRAM) or `series-x.cmd` (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — input is held until compilation finishes.
 
 ---
 
