@@ -47,9 +47,9 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging, stall and crash diagnostics, and this switch
-/// itself.
-const RUNTIME_ONLY: [&str; 19] = [
+/// runtime knobs, logging, stall and crash diagnostics, scripted input,
+/// and this switch itself.
+const RUNTIME_ONLY: [&str; 20] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -69,6 +69,7 @@ const RUNTIME_ONLY: [&str; 19] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    "LARP_INPUT_SCRIPT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -683,6 +684,32 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
+    }
+
+    /// A per-run input script's path changes nothing a blob's name follows
+    /// from: it only names a file of scripted pad presses for a run nobody
+    /// plays. A harness giving every run (or every A/B arm) its own script
+    /// file therefore keeps the earlier run's manifest instead of losing
+    /// the warm shortcut and rebuilding every pipeline. Only the exact
+    /// name is exempt: a longer name still changes the identity.
+    #[test]
+    fn an_input_script_path_keeps_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for value in ["C:/runs/1/script.txt", "C:/runs/2/script.txt"] {
+            let mut recording = base.clone();
+            recording
+                .env
+                .extend(blob_env([(OsString::from("LARP_INPUT_SCRIPT"), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("LARP_INPUT_SCRIPT invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+        let mut other = base.clone();
+        other
+            .env
+            .extend(blob_env([(OsString::from("LARP_INPUT_SCRIPT2"), OsString::from("x"))].into_iter()));
+        assert_ne!(other.identity(), base.identity(), "a longer name still changes the identity");
     }
 
     /// The stall, stack-dump and watchdog switches only change what a run
