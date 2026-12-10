@@ -46,17 +46,23 @@ struct Memo {
     order: VecDeque<CacheKey>,
 }
 
-static MEMO: Mutex<Memo> = Mutex::new(Memo {
-    map: HashMap::new(),
-    order: VecDeque::new(),
-});
+static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
+
+fn memo() -> &'static Mutex<Memo> {
+    MEMO.get_or_init(|| {
+        Mutex::new(Memo {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    })
+}
 
 fn memo_get(key: &CacheKey) -> Option<Arc<HostShader>> {
-    MEMO.lock().unwrap_or_else(|e| e.into_inner()).map.get(key).cloned()
+    memo().lock().unwrap_or_else(|e| e.into_inner()).map.get(key).cloned()
 }
 
 fn memo_insert(key: CacheKey, shader: &HostShader) {
-    let mut memo = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    let mut memo = memo().lock().unwrap_or_else(|e| e.into_inner());
     if memo.map.contains_key(&key) {
         return;
     }
