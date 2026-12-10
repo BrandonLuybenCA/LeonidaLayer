@@ -9,15 +9,23 @@
 //! `larp-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
+//! Within one run, decoded translations are also memoized in memory
+//! ([`MEMO`]), so a container translated (or read from disk) earlier in
+//! the run is served without another disk round-trip: no input copy, no
+//! key hash over the container, no file stat/read, no decode. The disk
+//! cache still owns persistence across runs; the memo only dedupes
+//! repeats within one run.
+//!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
@@ -25,6 +33,41 @@ use larp_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// In-process memo of decoded translations, keyed by the same key as the
+/// disk entry, so a repeat lookup in this run skips the disk round-trip
+/// entirely. Bounded with FIFO eviction so a long session cannot grow it
+/// without limit; eviction is safe because the disk entry remains and the
+/// next lookup just reads it again.
+const MEMO_CAP: usize = 1024;
+
+struct Memo {
+    map: HashMap<CacheKey, Arc<HostShader>>,
+    order: VecDeque<CacheKey>,
+}
+
+static MEMO: Mutex<Memo> = Mutex::new(Memo {
+    map: HashMap::new(),
+    order: VecDeque::new(),
+});
+
+fn memo_get(key: &CacheKey) -> Option<Arc<HostShader>> {
+    MEMO.lock().unwrap_or_else(|e| e.into_inner()).map.get(key).cloned()
+}
+
+fn memo_insert(key: CacheKey, shader: &HostShader) {
+    let mut memo = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    if memo.map.contains_key(&key) {
+        return;
+    }
+    if memo.map.len() >= MEMO_CAP {
+        if let Some(old) = memo.order.pop_front() {
+            memo.map.remove(&old);
+        }
+    }
+    memo.order.push_back(key);
+    memo.map.insert(key, Arc::new(shader.clone()));
+}
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
@@ -182,6 +225,14 @@ fn cached(
         translate,
         ran: AtomicBool::new(false),
     };
+    // The memo key is the disk key: the converter id/version and the input.
+    // A memo hit is the same translation the disk entry holds, so it counts
+    // as a hit and needs no disk round-trip at all.
+    let key = CacheKey::new(&converter, &input);
+    if let Some(hit) = memo_get(&key) {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok((*hit).clone());
+    }
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
@@ -198,13 +249,16 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: {what}");
+            memo_insert(key, &shader);
             return Ok(shader);
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    let shader = (converter.translate)(container)?;
+    memo_insert(key, &shader);
+    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -538,4 +592,88 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+/// The in-process memo serves a repeat lookup without touching disk at
+/// all: after the disk entry is deleted, the same material must still be
+/// served with no further translation.
+#[cfg(test)]
+#[test]
+fn memo_serves_repeats_without_touching_disk() {
+    use std::sync::atomic::AtomicUsize;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-memo-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("open memo cache");
+
+    let stub = HostShader {
+        stage: HwStage::Cs,
+        dxil: vec![0x44, 0x58, 0x42, 0x43, 0x9E],
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+
+    let calls = AtomicUsize::new(0);
+    // Material distinct from every other test in this file, so the
+    // process-global memo cannot serve (or be served by) another test.
+    let build_digest = [0x5Eu8; 32];
+    let rules = [0x9Eu8; 32];
+    let container: &[u8] = b"memo-repeat";
+    let lookup = || {
+        cached(
+            &cache,
+            "shader.dxil",
+            &build_digest,
+            true,
+            false,
+            &rules,
+            container,
+            |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(stub.clone())
+            },
+        )
+        .expect("cached lookup")
+    };
+
+    // Cold: translates once.
+    assert_eq!(lookup().dxil, stub.dxil);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Delete every disk entry: only the memo can serve the next lookup.
+    let mut stack = vec![dir.clone()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(d).expect("read cache dir") {
+            let entry = entry.expect("cache dir entry");
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                std::fs::remove_file(path).expect("remove disk entry");
+            }
+        }
+    }
+
+    // Warm, with no disk entry left: must come from the memo, not a re-translation.
+    assert_eq!(lookup().dxil, stub.dxil);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "memo must serve the repeat without translating again"
+    );
+
+    std::fs::remove_dir_all(dir).expect("remove test memo cache");
 }
