@@ -90,13 +90,37 @@ Done:
 - [x] **Shader cache v2** — in-process memo for decoded shader translations.
 - [x] **Drop superseded copies** — dead per-frame memory copies dropped before submission.
 - [x] **Auto texture-drop** — streamed textures step down automatically when the card is over its safe limit, step back up when calm.
-
-Still to do:
-
-- [ ] **Faster startup** — less work before the first frame.
-- [ ] **Keep upstream in sync** — pull upstream fixes in regularly so this fork never goes stale.
+- [x] **Faster startup** — the warm manifest survives a per-run input-script path instead of rebuilding all ~83k pipelines.
+- [x] **Keep upstream in sync** — merged upstream main with our optimizations kept.
 
 Progress is tracked in Issues as each piece lands.
+
+---
+
+### Quick-Reference Controls & Hotkeys
+
+| Key | Action |
+|---|---|
+| `F10` | Open in-game Settings, Language & live Controls editor |
+| `F7` | Toggle First-Person camera view |
+| `Backspace` | Open MFG Unlocker multiplier menu (when the MFG unlocker is enabled) |
+
+### Common Issues & Quick Fixes
+
+- **Game fails to launch (`MSVCP140.dll` / `VCRUNTIME140.dll` missing):** Install the [Visual C++ 2015–2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+- **Black 3D screen on NVIDIA (`series-s`):** Ensure the `dlss\` folder is present next to the program executable (or set the upscaler to DLSS with its path configured).
+- **Slow cold shader compilation / stutter:** Add a Windows Defender exclusion for your pipeline cache directory, or use the optional Defender cache exclusion `.bat` included in the release.
+
+## Building from Source
+
+Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK.
+
+```powershell
+cargo test --workspace
+cargo build --release
+```
+
+The built executable needs the runtime files from a FULL release package (Agility SDK, DLSS/FSR folders). See the [setup guide](docs/setup-and-quickstart.md) for the full runtime setup.
 
 ---
 
