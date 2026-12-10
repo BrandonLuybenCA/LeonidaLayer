@@ -7,6 +7,10 @@ on:
     branches: [main, amd-test, linux-test]
   merge_group:
     branches: [main]
+  # Fork note: push events do not start runs on this fork until the
+  # Actions opt-in is clicked in the GitHub UI, so CI is also runnable
+  # on demand. This adds no new behavior to push/PR runs.
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
