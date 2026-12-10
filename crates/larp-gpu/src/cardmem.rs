@@ -295,7 +295,7 @@ enum AutoStep {
 }
 
 impl AutoDrop {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self { level: 0, since: None, over: false }
     }
 
